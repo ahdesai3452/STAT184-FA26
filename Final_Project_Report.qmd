@@ -1,0 +1,379 @@
+---
+title: "Did Electric Cars Get More Range? Battery EVs in Washington State, Model Years 2011-2020"
+author: "Anush Desai, Student ID: 996394333"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+    fig-width: 6.5
+    fig-height: 3.2
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: setup
+# Install once in the Console, if needed:
+# install.packages(c("readr", "dplyr", "tidyr", "ggplot2", "knitr", "scales"))
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+```
+
+## Question
+
+**Did the electric range of battery electric cars improve from model year 2011 to 2020, and is the
+improvement explained by Tesla alone?**
+
+Range anxiety, meaning the worry about running out of charge, is one of the most common reasons people
+give for not buying an EV. If range has risen steadily across many brands, that barrier is shrinking for
+buyers in general. If only Tesla improved, the story is about one company rather than the industry. The
+outcome is **EPA electric range** (miles on a full charge). The predictors are **model year** and
+**whether the car is a Tesla**. The data cover battery electric vehicles (BEVs) registered in Washington
+State, model years 2011 to 2020.
+
+## Data
+
+- **Title:** Electric Vehicle Population Data
+- **Publisher:** Washington State Department of Licensing (DOL), published on the Washington State Open
+  Data Portal
+- **Source URL:** <https://data.wa.gov/Transportation/Electric-Vehicle-Population-Data/f6w7-q2d2>
+- **Accessed:** December 19, 2026
+- **Period covered:** vehicles currently registered with Washington DOL, model years 1999 to 2027
+- **License:** Open Data Commons Open Database License (ODbL 1.0). Reuse is allowed with attribution
+  to the Washington State Department of Licensing.
+
+**Download instructions.** The file used here was downloaded from the portal's API in CSV form:
+<https://data.wa.gov/resource/f6w7-q2d2.csv?$limit=1000000>. It was saved unchanged and compressed as
+`Electric_Vehicle_Population_Data.csv.gz` (`read_csv()` reads `.gz` files directly). The registration
+list is updated regularly, so a new download will have slightly different counts. The included file is
+the exact copy used for this report.
+
+```{r}
+#| label: import
+ev_raw <- read_csv("Electric_Vehicle_Population_Data.csv.gz", show_col_types = FALSE)
+n_raw  <- nrow(ev_raw)
+n_cols <- ncol(ev_raw)
+year_min <- min(ev_raw$model_year)
+year_max <- max(ev_raw$model_year)
+```
+
+The raw file has `r format(n_raw, big.mark = ",")` rows and `r n_cols` columns. **One row is one
+electric vehicle registered in Washington.** The variables used are `model_year`, `make`, `model`,
+`ev_type` (battery electric or plug-in hybrid), and `electric_range` (EPA-rated range in miles on
+electricity alone). Location columns such as county and city are not needed for this question. Because
+the data list cars people actually own, they show both which models existed and how many of each are on
+the road.
+
+## Cleaning and Transformation
+
+```{r}
+#| label: clean
+# Check for repeated vehicles (each car has a unique DOL vehicle ID)
+n_dupe_ids <- sum(duplicated(ev_raw$dol_vehicle_id))
+
+# Counts by vehicle type
+type_counts <- count(ev_raw, ev_type)
+
+# Battery electric vehicles only: plug-in hybrids also have a gas engine,
+# so their "electric range" means something different.
+bev <- ev_raw |>
+  filter(ev_type == "Battery Electric Vehicle (BEV)")
+n_bev <- nrow(bev)
+
+# Share of BEVs with a recorded range (> 0) for each model year.
+# DOL records 0 when the range "has not been researched".
+range_known <- bev |>
+  group_by(model_year) |>
+  summarise(vehicles = n(),
+            pct_with_range = mean(electric_range > 0, na.rm = TRUE) * 100)
+
+# Keep model years 2011-2020: the first year with more than a handful
+# of cars through the last year where range is recorded.
+bev_1120 <- bev |>
+  filter(model_year >= 2011, model_year <= 2020)
+n_1120 <- nrow(bev_1120)
+
+n_zero_range <- sum(bev_1120$electric_range == 0 | is.na(bev_1120$electric_range))
+
+# Vehicle-level table: one row per registered car with a known range
+bev_cars <- bev_1120 |>
+  filter(!is.na(electric_range), electric_range > 0) |>
+  mutate(tesla = if_else(make == "TESLA", "Tesla", "Other brands"))
+n_cars <- nrow(bev_cars)
+
+# Model-level table: one row per make-model-year.
+# A few models list two ranges in one year (different battery sizes);
+# keep the longest range, which is the best version available that year.
+bev_models <- bev_cars |>
+  group_by(make, model, model_year, tesla) |>
+  summarise(range = max(electric_range),
+            n_registered = n(),
+            .groups = "drop")
+n_models <- nrow(bev_models)
+n_multi_range <- bev_cars |>
+  distinct(make, model, model_year, electric_range) |>
+  count(make, model, model_year) |>
+  filter(n > 1) |>
+  nrow()
+```
+
+The steps below turn the raw file into the two analysis tables:
+
+1. **Duplicates:** `r n_dupe_ids` repeated vehicle IDs, so each row is a distinct car.
+2. **Vehicle type:** `r format(n_bev, big.mark = ",")` cars are battery electric and
+   `r format(n_raw - n_bev, big.mark = ",")` are plug-in hybrids. Plug-in hybrids were removed, since
+   their electric range (often 20-50 miles before the gas engine takes over) is not comparable.
+3. **A data gap (Figure 1):** DOL records a range of 0 when the range "has not been researched." Nearly
+   every BEV from model year 2021 or later has a range of 0. That doesn't mean the cars can't drive; the
+   field just wasn't filled in. Model years before 2011 have only a few dozen cars. So the analysis is
+   limited to **model years 2011 to 2020**, which leaves `r format(n_1120, big.mark = ",")` cars.
+4. **Remaining zeros:** `r n_zero_range` of those cars still had a range of 0 or missing and were dropped,
+   leaving **`r format(n_cars, big.mark = ",")` cars** with a known range.
+5. **Model-level table:** Popular models appear thousands of times (the 2018 Tesla Model 3 appears more
+   than 5,600 times), so a regression on individual cars would mostly measure which models sold well.
+   To ask whether *the cars available* got better, the data were collapsed to one row per make, model,
+   and model year, which gives **`r n_models` models**. `r n_multi_range` models listed two ranges in the
+   same year (different battery sizes), and the longest one was kept.
+
+A few cars have locations outside Washington (for example, military owners). They are still registered
+in Washington and were kept.
+
+```{r}
+#| label: fig-gap
+#| fig-cap: "BEVs registered in Washington by model year. Orange bars are cars with no recorded range (stored as 0). Range is essentially unavailable after model year 2020, which sets the end of the study period (dashed line)."
+bev |>
+  filter(model_year >= 2010) |>
+  mutate(range_status = if_else(electric_range > 0, "Range recorded", "Range missing (0)")) |>
+  count(model_year, range_status) |>
+  ggplot(aes(x = model_year, y = n, fill = range_status)) +
+  geom_col() +
+  geom_vline(xintercept = 2020.5, linetype = "dashed") +
+  scale_fill_manual(values = c("Range missing (0)" = "darkorange", "Range recorded" = "steelblue")) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(x = "Model year", y = "Registered BEVs", fill = NULL) +
+  theme_bw() +
+  theme(legend.position = "top")
+```
+
+Figure 1 also shows how fast EV ownership has grown. Washington has more registered cars from model year
+2023 alone than from all of 2011-2020 combined. The trade-off is that the newest cars, which probably
+have the longest ranges, can't be studied with this field.
+
+## Exploratory Analysis
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Electric range (miles) by group, model years 2011-2020. 'Models' counts each make-model-year once; 'Cars' counts every registered vehicle."
+summary_tbl <- bind_rows(
+  bev_models |>
+    group_by(Group = tesla) |>
+    summarise(Unit = "Models", n = n(), Min = min(range), Median = median(range),
+              Mean = mean(range), Max = max(range)),
+  bev_cars |>
+    group_by(Group = tesla) |>
+    summarise(Unit = "Cars", n = n(), Min = min(electric_range),
+              Median = median(electric_range), Mean = mean(electric_range),
+              Max = max(electric_range))
+)
+kable(summary_tbl, digits = 0)
+```
+
+Table 1 shows a large gap between brands. The typical Tesla model has more than twice the range of the
+typical non-Tesla model. The two units tell different stories for non-Tesla brands: the median *model* has
+87 miles, but the median *car* has 149. Washington drivers mostly bought the longer-range models
+(Bolt, newer Leafs), while many short-range models sold only a few copies. This is why the regression
+uses the model-level table: it measures what was available, not what was popular.
+
+```{r}
+#| label: fig-models
+#| fig-cap: "Electric range of each BEV model by model year (one point per make-model-year; points are slightly jittered sideways to reduce overlap). Lines are least-squares fits for each group."
+ggplot(bev_models, aes(x = model_year, y = range, color = tesla)) +
+  geom_point(position = position_jitter(width = 0.15, height = 0, seed = 184),
+             alpha = 0.8, size = 2) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE) +
+  scale_x_continuous(breaks = 2011:2020) +
+  scale_color_manual(values = c("Other brands" = "steelblue", "Tesla" = "firebrick")) +
+  labs(x = "Model year", y = "EPA electric range (miles)", color = NULL) +
+  theme_bw() +
+  theme(legend.position = "top")
+```
+
+Figure 2 is the key plot. Through 2016, almost every non-Tesla model had less than 100 miles of range,
+mostly city cars like the Nissan Leaf, Fiat 500e, and BMW i3. From 2017 on, non-Tesla models jump. The
+Chevrolet Bolt (238 miles), Hyundai Kona (258), and Kia Niro (239) reach Tesla-like numbers. Tesla
+models stay above 200 miles throughout and climb above 300 by 2020. Both groups trend upward. The
+non-Tesla line is steeper, and its rise looks more like a jump around 2017 than a smooth climb. A
+model with a shared year slope plus a Tesla offset is the simplest summary, and the model checks
+test whether the slopes really differ.
+
+```{r}
+#| label: fig-weighted
+#| fig-cap: "Average range of the BEVs actually registered, by model year. This weights each model by how many Washington drivers own one."
+bev_cars |>
+  group_by(model_year, tesla) |>
+  summarise(avg_range = mean(electric_range), .groups = "drop") |>
+  ggplot(aes(x = model_year, y = avg_range, color = tesla)) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  scale_x_continuous(breaks = 2011:2020) +
+  scale_color_manual(values = c("Other brands" = "steelblue", "Tesla" = "firebrick")) +
+  labs(x = "Model year", y = "Average range (miles)", color = NULL) +
+  theme_bw() +
+  theme(legend.position = "top")
+```
+
+Figure 3 shows the same trend from a driver's point of view. The average non-Tesla car on Washington roads
+went from about 75 miles (2011-2013, mostly Leafs) to over 200 miles by 2020. The Tesla line dips in
+2017-2018 because the cheaper Model 3 (about 215-220 miles) became the most common Tesla. That dip is
+about which car people bought, which is why the model uses the model-level table.
+
+## Model
+
+**Outcome:** EPA electric range in miles. **Predictors:** model year (numeric) and Tesla (yes/no).
+**Data:** the `r n_models`-row model-level table. **Method:** multiple linear regression,
+`lm(range ~ model_year + tesla)`.
+
+A linear model fits the roughly straight, parallel trends in Figure 2. The model-year slope answers the
+first part of the question (how many miles per year range improved). The Tesla coefficient measures the
+gap between Tesla and other brands. If the year slope stays clearly positive after adjusting for Tesla,
+the improvement is not only Tesla.
+
+```{r}
+#| label: model
+range_model <- lm(range ~ model_year + tesla, data = bev_models)
+model_sum <- summary(range_model)
+ci <- confint(range_model)
+
+year_slope <- coef(range_model)[["model_year"]]
+year_lo    <- ci["model_year", 1]
+year_hi    <- ci["model_year", 2]
+tesla_gap  <- coef(range_model)[["teslaTesla"]]
+tesla_lo   <- ci["teslaTesla", 1]
+tesla_hi   <- ci["teslaTesla", 2]
+r2         <- model_sum$r.squared
+resid_se   <- model_sum$sigma
+
+# Does the year trend differ for Tesla? Compare with an interaction model.
+model_int <- lm(range ~ model_year * tesla, data = bev_models)
+int_test  <- anova(range_model, model_int)
+int_p     <- int_test$`Pr(>F)`[2]
+slope_other <- coef(model_int)[["model_year"]]
+slope_tesla <- slope_other + coef(model_int)[["model_year:teslaTesla"]]
+
+coef_tbl <- data.frame(
+  Term      = c("Intercept", "Model year (per year)", "Tesla (vs other brands)"),
+  Estimate  = coef(range_model),
+  Std_Error = model_sum$coefficients[, 2],
+  CI_low    = ci[, 1],
+  CI_high   = ci[, 2],
+  p_value   = format.pval(model_sum$coefficients[, 4], digits = 3)
+)
+```
+
+```{r}
+#| label: tbl-model
+#| tbl-cap: "Linear regression of electric range (miles) on model year and Tesla, using one row per make-model-year (n = 100)."
+kable(coef_tbl, digits = 1, row.names = FALSE,
+      col.names = c("Term", "Estimate", "Std. Error", "95% CI low", "95% CI high", "p-value"))
+```
+
+**Interpretation.** Holding brand group fixed, range increased by about **`r round(year_slope)` miles per
+model year** (95% CI `r round(year_lo)` to `r round(year_hi)`), or roughly
+`r round(year_slope * 9)` miles over 2011-2020. In the same model year, a Tesla model had about
+**`r round(tesla_gap)` more miles** of range than another brand's model (95% CI `r round(tesla_lo)` to
+`r round(tesla_hi)`). The two predictors explain `r round(r2 * 100)`% of the variation in range
+(R² = `r round(r2, 2)`). A typical model is still about ±`r round(resid_se)` miles from its prediction,
+because cars from the same year range from small city cars to long-range SUVs. (The large negative
+intercept is the predicted range in year 0, which has no real meaning.)
+
+```{r}
+#| label: fig-diagnostics
+#| fig-cap: "Model checks. Left: residuals vs fitted values (red = loess smooth). Right: normal Q-Q plot of residuals."
+#| fig-height: 3
+bev_models <- bev_models |>
+  mutate(fitted = fitted(range_model), resid = resid(range_model))
+
+diag_data <- bind_rows(
+  data.frame(panel = "Residuals vs fitted", x = bev_models$fitted, y = bev_models$resid),
+  data.frame(panel = "Normal Q-Q",
+             x = qnorm(ppoints(nrow(bev_models))), y = sort(bev_models$resid))
+) |>
+  mutate(panel = factor(panel, levels = c("Residuals vs fitted", "Normal Q-Q")))
+
+ggplot(diag_data, aes(x = x, y = y)) +
+  geom_point(alpha = 0.6) +
+  geom_hline(data = data.frame(panel = factor("Residuals vs fitted",
+                                              levels = levels(diag_data$panel))),
+             aes(yintercept = 0), linetype = "dashed") +
+  geom_abline(data = data.frame(panel = factor("Normal Q-Q", levels = levels(diag_data$panel)),
+                                intercept = mean(bev_models$resid), slope = sd(bev_models$resid)),
+              aes(intercept = intercept, slope = slope), color = "red") +
+  geom_smooth(data = filter(diag_data, panel == "Residuals vs fitted"),
+              method = "loess", formula = y ~ x, se = FALSE, color = "red") +
+  facet_wrap(~ panel, scales = "free") +
+  labs(x = NULL, y = NULL) +
+  theme_bw()
+```
+
+**Model checks.** Fitting separate slopes for each group gives about `r round(slope_other)` miles per
+year for other brands and `r round(slope_tesla)` for Tesla. The F-test for that difference is
+borderline (p = `r signif(int_p, 2)`). That is weak evidence that other brands improved faster, but not
+strong enough to need the more complex model. In Figure 4 the loess line bends: residuals are negative
+for fitted values around 100-130 miles and positive around 150-180. That is the 2017 jump. Non-Tesla
+range was flat through 2016 and then jumped, so a straight line underestimates the
+2017-2020 long-range models (Table 3) and overestimates small cars like the Smart EQ Fortwo. The
+fitted slope is best read as the average improvement per year over the decade, not a steady yearly
+gain. The Q-Q plot is close to the line with a slightly heavy upper tail, which comes from those
+same long-range models. Models of the same car in consecutive years
+(such as the Leaf every year) are not fully independent, so the standard errors are probably a little
+too small. The year effect is large enough (t = `r round(model_sum$coefficients["model_year", 3], 1)`)
+that this would not change the conclusion.
+
+```{r}
+#| label: tbl-outliers
+#| tbl-cap: "Models furthest from the fitted line."
+bev_models |>
+  arrange(desc(abs(resid))) |>
+  head(5) |>
+  transmute(Make = make, Model = model, Year = model_year,
+            `Range (mi)` = range, `Predicted (mi)` = round(fitted),
+            `Difference` = round(resid)) |>
+  kable()
+```
+
+## Conclusion
+
+**Answer:** Yes. The range of battery electric cars registered in Washington improved steadily from model
+year 2011 to 2020, by about **`r round(year_slope)` miles per year** after accounting for brand, and the
+improvement was not just Tesla. Tesla models had about `r round(tesla_gap)` more miles of range than
+other brands in the same year, but other brands improved at least as fast (about
+`r round(slope_other)` vs `r round(slope_tesla)` miles per year when fit separately). The biggest change
+was a jump for non-Tesla brands starting in 2017. Cars like the Chevrolet Bolt, Hyundai Kona, and Kia Niro brought 230+ mile
+range to non-luxury buyers, and the average non-Tesla EV on Washington roads went from about 75 to over
+200 miles.
+
+**Limitations.**
+
+- **No range data after 2020.** DOL hasn't recorded range for most 2021+ vehicles, which are the large
+  majority of EVs in the state. The trend can't be checked for the newest cars, and those are probably
+  where range has grown the most.
+- **Registered cars, not all cars sold.** The data include only cars still registered in Washington.
+  Models that were rare in the state, or older cars already scrapped, are under-represented.
+- **One range per model-year.** Keeping the longest battery option overstates the range of some cheaper
+  trims. EPA range is also a lab estimate, and real-world range drops in cold weather and as batteries age.
+- **Simple model.** A straight line smooths over the 2017 jump, as the residual plot shows. Year and
+  brand group explain about two-thirds of the variation. Price, vehicle size,
+  and battery size are not in the data and likely explain much of the rest.
+- **Association, not cause.** Model year stands in for many things changing at once, including battery
+  cost, competition, and policy.
+
+## References
+
+Washington State Department of Licensing (2026). *Electric Vehicle Population Data.* Washington State
+Open Data Portal. <https://data.wa.gov/Transportation/Electric-Vehicle-Population-Data/f6w7-q2d2>.
+Accessed December 19, 2026.
